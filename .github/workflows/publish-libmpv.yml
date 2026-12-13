@@ -1,0 +1,72 @@
+name: Publish Curated libmpv-2.dll
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install p7zip
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full jq curl
+
+      - name: Fetch latest upstream LGPL non-v3 asset
+        id: upstream
+        run: |
+          RELEASE_JSON=$(curl -fsSL https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest)
+          ASSET_LINE=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name | test("^mpv-dev-lgpl-x86_64-[0-9]{8}-git-[a-f0-9]+\\.7z$")) | "\(.name)\t\(.browser_download_url)"' | head -n1)
+          if [ -z "$ASSET_LINE" ]; then
+            echo "Could not locate upstream mpv-dev-lgpl-x86_64 archive."
+            exit 1
+          fi
+          UPSTREAM_NAME=$(echo "$ASSET_LINE" | cut -f1)
+          UPSTREAM_URL=$(echo "$ASSET_LINE" | cut -f2)
+          OUT_NAME="${UPSTREAM_NAME/mpv-dev-lgpl-/libmpv-lgpl-}"
+          echo "upstream_name=$UPSTREAM_NAME" >> "$GITHUB_OUTPUT"
+          echo "upstream_url=$UPSTREAM_URL" >> "$GITHUB_OUTPUT"
+          echo "out_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Check if latest release already has this build
+        id: check
+        run: |
+          CURRENT_SHA=$(curl -fsSL "https://github.com/${{ github.repository }}/releases/download/latest/sha256.txt" 2>/dev/null || true)
+          if echo "$CURRENT_SHA" | grep -Fq "${{ steps.upstream.outputs.out_name }}"; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Repack libmpv-2.dll and generate sha256.txt
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          mkdir -p work/extract work/dist
+          curl -fsSL -o work/upstream.7z "${{ steps.upstream.outputs.upstream_url }}"
+          7z x work/upstream.7z -owork/extract -y >/dev/null
+          DLL_PATH=$(find work/extract -type f -iname 'libmpv-2.dll' | head -n1)
+          if [ -z "$DLL_PATH" ]; then
+            echo "libmpv-2.dll not found inside upstream archive."
+            exit 1
+          fi
+          cp "$DLL_PATH" work/dist/libmpv-2.dll
+          (cd work/dist && 7z a -t7z -mx=9 "../${{ steps.upstream.outputs.out_name }}" libmpv-2.dll >/dev/null)
+          (cd work && sha256sum "${{ steps.upstream.outputs.out_name }}" > sha256.txt)
+
+      - name: Publish to 'latest' release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --repo "${{ github.repository }}" --cleanup-tag --yes || true
+          gh release create latest \
+            "work/${{ steps.upstream.outputs.out_name }}" \
+            work/sha256.txt \
+            --repo "${{ github.repository }}" \
+            --target main \
+            --title "Latest LGPL libmpv-2.dll (${{ steps.upstream.outputs.out_name }})" \
+            --notes "Curated LGPL x86_64 libmpv-2.dll mirrored from upstream mpv-winbuild for HighScenes." \
+            --latest
