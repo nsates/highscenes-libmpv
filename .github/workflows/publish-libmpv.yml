@@ -91,6 +91,10 @@ jobs:
           # Not the github.workspace expression, which is a path outside the container.
           echo "ROOT=$GITHUB_WORKSPACE/mpv-winbuild-cmake" >> "$GITHUB_ENV"
           echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> "$GITHUB_ENV"
+          # The recipe resets the source of each package with git. Where a source is
+          # missing, git would go up to the recipe's own repo and reset that, which
+          # drops our changes to it.
+          echo "GIT_CEILING_DIRECTORIES=$GITHUB_WORKSPACE/mpv-winbuild-cmake/src_packages" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v7
         with:
@@ -123,6 +127,9 @@ jobs:
           cp ../this/patches/mpv-*.patch packages/
           sed -i 's|^    UPDATE_COMMAND ""$|    PATCH_COMMAND ${EXEC} git am --3way ${CMAKE_CURRENT_SOURCE_DIR}/mpv-*.patch\n&|' packages/mpv.cmake
           grep -q 'PATCH_COMMAND .*mpv-\*\.patch' packages/mpv.cmake
+          git add packages
+          git commit --quiet --message 'Patch mpv'
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Restore the compiler
         id: toolchain
@@ -172,10 +179,24 @@ jobs:
           key: ccache-${{ github.run_id }}
           restore-keys: ccache-
 
+      # Not with upstream's build.sh, which first downloads every package of the
+      # recipe: one dead link among those that libmpv doesn't need would stop it.
       - name: Build libmpv
+        env:
+          RECIPE: ${{ steps.recipe.outputs.commit }}
         run: |
           cd "$ROOT"
-          bash ../mpv-winbuild/build.sh -t 64 -c clang -s true
+          cmake -Wno-dev --fresh -DTARGET_ARCH=x86_64-w64-mingw32 -DCOMPILER_TOOLCHAIN=clang \
+            -DCMAKE_INSTALL_PREFIX="$ROOT/clang_root" \
+            -DMINGW_INSTALL_PREFIX="$ROOT/build64/install/x86_64-w64-mingw32" \
+            -DCLANG_PACKAGES_LTO=ON -DENABLE_CCACHE=ON \
+            -DSINGLE_SOURCE_LOCATION="$ROOT/src_packages" -DRUSTUP_LOCATION="$ROOT/install_rustup" \
+            -G Ninja -S . -B build64
+          ninja -C build64 mpv
+          if [ "$(git rev-parse HEAD)" != "$RECIPE" ] || ! git diff --quiet; then
+            echo "::error::The recipe changed during the build."
+            exit 1
+          fi
 
       - name: Save compiled objects
         uses: actions/cache/save@v6.1.0
@@ -185,15 +206,14 @@ jobs:
 
       - name: Check and repack libmpv-2.dll
         run: |
-          mkdir -p work/extract work/dist
-          ARCHIVE=$(find "$ROOT/release" -maxdepth 1 -name 'mpv-dev-lgpl-x86_64-*-git-*.7z' | head -n1)
-          if [ -z "$ARCHIVE" ]; then
-            echo "::error::The build left no mpv-dev-lgpl-x86_64 archive."
+          mkdir -p work/dist work/out
+          BUILT=$(find "$ROOT/build64" -maxdepth 1 -type d -name 'mpv-dev-lgpl-x86_64-*-git-*' | head -n1)
+          if [ -z "$BUILT" ]; then
+            echo "::error::The build left no mpv-dev-lgpl-x86_64 folder."
             exit 1
           fi
-          7z x "$ARCHIVE" -owork/extract -y >/dev/null
-          DLL_PATH=$(find work/extract -type f -iname 'libmpv-2.dll' | head -n1)
-          if [ -z "$DLL_PATH" ]; then
+          DLL_PATH="$BUILT/libmpv-2.dll"
+          if [ ! -f "$DLL_PATH" ]; then
             echo "::error::libmpv-2.dll not found inside the build."
             exit 1
           fi
@@ -206,12 +226,10 @@ jobs:
             echo "::error::The build has GPL parts, which HighScenes must not ship."
             exit 1
           fi
-          OUT_NAME=$(basename "$ARCHIVE")
+          OUT_NAME=$(basename "$BUILT").7z
           OUT_NAME="${OUT_NAME/mpv-dev-lgpl-/libmpv-lgpl-}"
           cp --preserve=timestamps "$DLL_PATH" work/dist/libmpv-2.dll
-          (cd work/dist && 7z a -t7z -mx=9 "../$OUT_NAME" libmpv-2.dll >/dev/null)
-          mkdir work/out
-          mv "work/$OUT_NAME" work/out/
+          (cd work/dist && 7z a -t7z -mx=9 "../out/$OUT_NAME" libmpv-2.dll >/dev/null)
           (cd work/out && sha256sum "$OUT_NAME" > sha256.txt)
 
       - uses: actions/upload-artifact@v7
