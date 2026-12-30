@@ -3,7 +3,7 @@ name: Publish Curated libmpv-2.dll
 # Builds the newest mpv with the patches of this repo, as LGPL, and publishes it
 # as a pre-release. The build recipe is upstream's: zhongfly/mpv-winbuild on top
 # of shinchiro/mpv-winbuild-cmake. The first run also builds the compiler, which
-# adds about an hour.
+# adds about 25 minutes to the 40 of the rest.
 on:
   schedule:
     - cron: '0 6 * * 1'

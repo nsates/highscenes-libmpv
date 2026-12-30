@@ -14,7 +14,7 @@ To hold a build, or to release one without the wait, run the *Release or hold a 
 
 ## How a build is made
 
-*Publish Curated libmpv-2.dll* compiles it on GitHub, with the recipe of [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) and [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake) in its LGPL variant. A run that also has to build the compiler takes a few hours; the compiler is then kept for the next runs.
+*Publish Curated libmpv-2.dll* compiles it on GitHub, with the recipe of [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) and [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake) in its LGPL variant. A run that also has to build the compiler takes a bit over an hour; the compiler is then kept for the next runs.
 
 To try a change without publishing anything, run the workflow from the Actions tab with `dry_run`. The archive is attached to the run as `libmpv`.
 
