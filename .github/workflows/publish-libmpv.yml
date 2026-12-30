@@ -81,8 +81,11 @@ jobs:
           pacman-key --init
           pacman-key --populate archlinux
           pacman -Syu --noconfirm
+          # The list of zhongfly/mpv-winbuild. Some are needed only for what they
+          # bring along, such as jinja2 with rst2pdf.
           pacman -S --noconfirm --needed git ninja cmake meson clang lld libc++ unzip ragel yasm nasm gperf \
-            lib32-gcc-libs lib32-glib2 curl wget mimalloc ccache 7zip shaderc python
+            rst2pdf lib32-gcc-libs lib32-glib2 python-cairo curl wget mimalloc ccache python-pip 7zip shaderc
+          python -c 'import jinja2'
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global pull.rebase true
@@ -192,13 +195,15 @@ jobs:
             -DCLANG_PACKAGES_LTO=ON -DENABLE_CCACHE=ON \
             -DSINGLE_SOURCE_LOCATION="$ROOT/src_packages" -DRUSTUP_LOCATION="$ROOT/install_rustup" \
             -G Ninja -S . -B build64
-          ninja -C build64 mpv
+          # Goes on after a failure, so that one run shows all of them.
+          ninja -C build64 -k 0 mpv
           if [ "$(git rev-parse HEAD)" != "$RECIPE" ] || ! git diff --quiet; then
             echo "::error::The recipe changed during the build."
             exit 1
           fi
 
       - name: Save compiled objects
+        if: always()
         uses: actions/cache/save@v6.1.0
         with:
           path: .ccache
