@@ -1,92 +1,263 @@
 name: Publish Curated libmpv-2.dll
 
+# Builds the newest mpv with the patches of this repo, as LGPL, and publishes it
+# as a pre-release. The build recipe is upstream's: zhongfly/mpv-winbuild on top
+# of shinchiro/mpv-winbuild-cmake. The first run also builds the compiler, which
+# adds about an hour.
 on:
   schedule:
     - cron: '0 6 * * 1'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only build. The archive is attached to the run and nothing is published
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: publish-libmpv
   cancel-in-progress: false
 
 jobs:
-  publish:
+  check:
     runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+      commit: ${{ steps.check.outputs.commit }}
+      patches: ${{ steps.check.outputs.patches }}
     steps:
-      - name: Install p7zip
-        run: sudo apt-get update && sudo apt-get install -y p7zip-full jq curl
+      - uses: actions/checkout@v7
 
-      - name: Fetch latest upstream LGPL non-v3 asset
-        id: upstream
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Check that the patches fit the newest mpv
         run: |
-          RELEASE_JSON=$(curl -fsSL \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest)
-          ASSET_LINE=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name | test("^mpv-dev-lgpl-x86_64-[0-9]{8}-git-[a-f0-9]+\\.7z$")) | "\(.name)\t\(.browser_download_url)"' | head -n1)
-          if [ -z "$ASSET_LINE" ]; then
-            echo "Could not locate upstream mpv-dev-lgpl-x86_64 archive."
-            exit 1
-          fi
-          UPSTREAM_NAME=$(echo "$ASSET_LINE" | cut -f1)
-          UPSTREAM_URL=$(echo "$ASSET_LINE" | cut -f2)
-          OUT_NAME="${UPSTREAM_NAME/mpv-dev-lgpl-/libmpv-lgpl-}"
-          RELEASE_TAG=$(echo "$OUT_NAME" | sed -E 's/^libmpv-lgpl-x86_64-([0-9]{4})([0-9]{2})([0-9]{2})-git-([a-f0-9]+)\.7z$/\1-\2-\3-\4/')
-          if [ -z "$RELEASE_TAG" ] || [ "$RELEASE_TAG" = "$OUT_NAME" ]; then
-            echo "Could not derive release tag from $OUT_NAME."
-            exit 1
-          fi
-          echo "upstream_name=$UPSTREAM_NAME" >> "$GITHUB_OUTPUT"
-          echo "upstream_url=$UPSTREAM_URL" >> "$GITHUB_OUTPUT"
-          echo "out_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
-          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          git clone --quiet --depth 1 https://github.com/mpv-player/mpv.git "$RUNNER_TEMP/mpv"
+          for patch in patches/mpv-*.patch; do
+            if ! git -C "$RUNNER_TEMP/mpv" apply --index "$PWD/$patch"; then
+              echo "::error::$patch no longer applies to mpv. Nothing was built, and the latest release stays. See Patches in the README."
+              exit 1
+            fi
+          done
 
-      - name: Check if this build is already published
+      - name: Check if this mpv with these patches is already published
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
         run: |
-          if gh release view "${{ steps.upstream.outputs.release_tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          COMMIT=$(git -C "$RUNNER_TEMP/mpv" rev-parse HEAD)
+          PATCHES=$(cat patches/mpv-*.patch | sha256sum | cut -c1-12)
+          SKIP=false
+          if [ "$DRY_RUN" != true ] && gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].body' \
+            | grep -Fq "mpv $COMMIT, patches $PATCHES"; then
+            echo "mpv $COMMIT with patches $PATCHES is already published."
+            SKIP=true
           fi
-          CURRENT_SHA=$(curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/sha256.txt" 2>/dev/null || true)
-          if echo "$CURRENT_SHA" | grep -Fq "${{ steps.upstream.outputs.out_name }}"; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
+          {
+            echo "commit=$COMMIT"
+            echo "patches=$PATCHES"
+            echo "skip=$SKIP"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Repack libmpv-2.dll and generate sha256.txt
-        if: steps.check.outputs.skip != 'true'
+  build:
+    needs: check
+    if: needs.check.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    container:
+      image: ghcr.io/archlinux/archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    env:
+      CCACHE_MAXSIZE: 500M
+      CCACHE_SLOPPINESS: locale,time_macros
+    steps:
+      - name: Install the build tools
+        run: |
+          printf '[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed git ninja cmake meson clang lld libc++ unzip ragel yasm nasm gperf \
+            lib32-gcc-libs lib32-glib2 curl wget mimalloc ccache 7zip shaderc python
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global pull.rebase true
+          git config --global rebase.autoStash true
+          git config --global fetch.prune true
+          # Not the github.workspace expression, which is a path outside the container.
+          echo "ROOT=$GITHUB_WORKSPACE/mpv-winbuild-cmake" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+        with:
+          path: this
+      - uses: actions/checkout@v7
+        with:
+          repository: zhongfly/mpv-winbuild
+          path: mpv-winbuild
+      - uses: actions/checkout@v7
+        with:
+          repository: shinchiro/mpv-winbuild-cmake
+          path: mpv-winbuild-cmake
+          fetch-depth: 0
+
+      - name: Prepare the recipe
+        id: recipe
+        run: |
+          cd "$ROOT"
+          echo "toolchain=$(git rev-parse HEAD:toolchain)" >> "$GITHUB_OUTPUT"
+          # ccache is set up by this workflow instead.
+          sed -i '/ccache_conf.in/d' CMakeLists.txt
+          sed -i '/ccache/d' exec.in
+          git diff --quiet || git commit --quiet --all --message 'Use the ccache of the workflow'
+          for patch in ../mpv-winbuild/patch/*.patch; do
+            git am --3way "$patch" || git am --abort
+          done
+          # Without this one the build would be GPL, so it has to apply.
+          git am --3way ../mpv-winbuild/compile-lgpl-libmpv.patch
+          # Has mpv patched the way the recipe patches its other packages.
+          cp ../this/patches/mpv-*.patch packages/
+          sed -i 's|^    UPDATE_COMMAND ""$|    PATCH_COMMAND ${EXEC} git am --3way ${CMAKE_CURRENT_SOURCE_DIR}/mpv-*.patch\n&|' packages/mpv.cmake
+          grep -q 'PATCH_COMMAND .*mpv-\*\.patch' packages/mpv.cmake
+
+      - name: Restore the compiler
+        id: toolchain
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            mpv-winbuild-cmake/clang_root
+            mpv-winbuild-cmake/build64
+            mpv-winbuild-cmake/install_rustup
+          key: toolchain-${{ steps.recipe.outputs.toolchain }}
+
+      - name: Build the compiler
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          cd "$ROOT"
+          configure() {
+            cmake -Wno-dev -DTARGET_ARCH=x86_64-w64-mingw32 -DCOMPILER_TOOLCHAIN=clang \
+              -DCMAKE_INSTALL_PREFIX="$ROOT/clang_root" \
+              -DMINGW_INSTALL_PREFIX="$ROOT/$1/install/x86_64-w64-mingw32" \
+              -DSINGLE_SOURCE_LOCATION="$ROOT/src_packages" -DRUSTUP_LOCATION="$ROOT/install_rustup" \
+              -G Ninja -S . -B "$ROOT/$1"
+          }
+          # In a folder of its own, because what is left of it is too large to cache.
+          configure buildllvm
+          ninja -C buildllvm llvm
+          rm -rf buildllvm
+          configure build64
+          ninja -C build64 llvm-download
+          ninja -C build64 llvm-clang
+          ninja -C build64 rustup
+          ninja -C build64 cargo-clean
+
+      - name: Save the compiler
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: |
+            mpv-winbuild-cmake/clang_root
+            mpv-winbuild-cmake/build64
+            mpv-winbuild-cmake/install_rustup
+          key: toolchain-${{ steps.recipe.outputs.toolchain }}
+
+      - name: Restore compiled objects
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+
+      - name: Build libmpv
+        run: |
+          cd "$ROOT"
+          bash ../mpv-winbuild/build.sh -t 64 -c clang -s true
+
+      - name: Save compiled objects
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ github.run_id }}
+
+      - name: Check and repack libmpv-2.dll
         run: |
           mkdir -p work/extract work/dist
-          curl -fsSL -o work/upstream.7z "${{ steps.upstream.outputs.upstream_url }}"
-          7z x work/upstream.7z -owork/extract -y >/dev/null
-          DLL_PATH=$(find work/extract -type f -iname 'libmpv-2.dll' | head -n1)
-          if [ -z "$DLL_PATH" ]; then
-            echo "libmpv-2.dll not found inside upstream archive."
+          ARCHIVE=$(find "$ROOT/release" -maxdepth 1 -name 'mpv-dev-lgpl-x86_64-*-git-*.7z' | head -n1)
+          if [ -z "$ARCHIVE" ]; then
+            echo "::error::The build left no mpv-dev-lgpl-x86_64 archive."
             exit 1
           fi
-          cp "$DLL_PATH" work/dist/libmpv-2.dll
-          (cd work/dist && 7z a -t7z -mx=9 "../${{ steps.upstream.outputs.out_name }}" libmpv-2.dll >/dev/null)
-          (cd work && sha256sum "${{ steps.upstream.outputs.out_name }}" > sha256.txt)
+          7z x "$ARCHIVE" -owork/extract -y >/dev/null
+          DLL_PATH=$(find work/extract -type f -iname 'libmpv-2.dll' | head -n1)
+          if [ -z "$DLL_PATH" ]; then
+            echo "::error::libmpv-2.dll not found inside the build."
+            exit 1
+          fi
+          if ! grep -aq 'sub-image-top-pos' "$DLL_PATH"; then
+            echo "::error::The build lacks the patches."
+            exit 1
+          fi
+          # mpv lists what it was built with, in alphabetical order.
+          if grep -aq 'glob-win32 gpl ' "$DLL_PATH"; then
+            echo "::error::The build has GPL parts, which HighScenes must not ship."
+            exit 1
+          fi
+          OUT_NAME=$(basename "$ARCHIVE")
+          OUT_NAME="${OUT_NAME/mpv-dev-lgpl-/libmpv-lgpl-}"
+          cp --preserve=timestamps "$DLL_PATH" work/dist/libmpv-2.dll
+          (cd work/dist && 7z a -t7z -mx=9 "../$OUT_NAME" libmpv-2.dll >/dev/null)
+          mkdir work/out
+          mv "work/$OUT_NAME" work/out/
+          (cd work/out && sha256sum "$OUT_NAME" > sha256.txt)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: libmpv
+          path: work/out/
+          if-no-files-found: error
+
+      - name: Collect the logs
+        if: always()
+        run: find "$ROOT/build64" -type f -name '*-*.log' -print0 2>/dev/null | tar -czf logs.tar.gz --null --files-from -
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: logs
+          path: logs.tar.gz
+
+  publish:
+    needs: [check, build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: libmpv
+          path: work
 
       - name: Publish as a pre-release (promote-libmpv.yml releases it a week later)
-        if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          PATCHES: ${{ needs.check.outputs.patches }}
         run: |
-          gh release create "${{ steps.upstream.outputs.release_tag }}" \
-            "work/${{ steps.upstream.outputs.out_name }}" \
-            work/sha256.txt \
-            --repo "${{ github.repository }}" \
+          cd work
+          OUT_NAME=$(basename libmpv-lgpl-x86_64-*.7z)
+          RELEASE_TAG=$(echo "$OUT_NAME" | sed -E 's/^libmpv-lgpl-x86_64-([0-9]{4})([0-9]{2})([0-9]{2})-git-([a-f0-9]+)\.7z$/\1-\2-\3-\4/')
+          if [ -z "$RELEASE_TAG" ] || [ "$RELEASE_TAG" = "$OUT_NAME" ]; then
+            echo "::error::Could not derive the release tag from $OUT_NAME."
+            exit 1
+          fi
+          sha256sum --check sha256.txt
+          gh release create "$RELEASE_TAG" "$OUT_NAME" sha256.txt \
+            --repo "$GITHUB_REPOSITORY" \
             --target main \
-            --title "LGPL libmpv-2.dll (${{ steps.upstream.outputs.out_name }})" \
-            --notes "Curated LGPL x86_64 libmpv-2.dll mirrored from upstream mpv-winbuild for HighScenes." \
+            --title "LGPL libmpv-2.dll ($OUT_NAME)" \
+            --notes "LGPL x86_64 libmpv-2.dll for HighScenes, built from mpv $COMMIT, patches $PATCHES (the patches folder of this repo)." \
             --prerelease

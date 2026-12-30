@@ -1,0 +1,379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nsates <nsates@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:53:59 +0300
+Subject: [PATCH] sub: add --sub-image-top-pos and the sub-images property
+
+--sub-pos never moves an image subtitle that starts in the upper half of
+the frame, so nothing could move the lines that a Blu-ray or DVD puts at
+the top. --sub-image-top-pos places them, by where they start.
+
+sub-images tells a client where the images are and which of the two
+options moves each of them.
+---
+ DOCS/interface-changes/sub-image-top-pos.txt |   2 +
+ DOCS/man/input.rst                           |  10 ++
+ DOCS/man/options.rst                         |   8 ++
+ options/options.c                            |   3 +
+ options/options.h                            |   1 +
+ player/command.c                             |  44 +++++++
+ sub/dec_sub.c                                |   6 +
+ sub/dec_sub.h                                |  14 +++
+ sub/sd_lavc.c                                | 120 +++++++++++++++----
+ 9 files changed, 183 insertions(+), 25 deletions(-)
+ create mode 100644 DOCS/interface-changes/sub-image-top-pos.txt
+
+diff --git a/DOCS/interface-changes/sub-image-top-pos.txt b/DOCS/interface-changes/sub-image-top-pos.txt
+new file mode 100644
+index 0000000..5baefec
+--- /dev/null
++++ b/DOCS/interface-changes/sub-image-top-pos.txt
+@@ -0,0 +1,2 @@
++add `--sub-image-top-pos` option
++add `sub-images` and `secondary-sub-images` properties
+diff --git a/DOCS/man/input.rst b/DOCS/man/input.rst
+index 9c055da..a38cc8e 100644
+--- a/DOCS/man/input.rst
++++ b/DOCS/man/input.rst
+@@ -3379,6 +3379,16 @@ Property list
+ ``secondary-sub-text``
+     Same as ``sub-text`` (with the same sub-properties), but for the secondary subtitles.
+ 
++``sub-images``
++    The bitmaps of the current image subtitle, as an array of maps with their place
++    on the OSD: ``x``, ``y``, ``w`` and ``h`` in OSD pixels, and ``place``, which is
++    ``top`` for one that ``--sub-image-top-pos`` places, ``bottom`` for one that
++    ``--sub-pos`` moves and ``other`` for the rest. Empty if there is no current
++    subtitle, and unavailable if the track is not an image subtitle.
++
++``secondary-sub-images``
++    Same as ``sub-images``, but for the secondary subtitles.
++
+ ``sub-start``
+     The current subtitle start time (in seconds). If there's multiple current
+     subtitles, returns the first start time. If no current subtitle is present
+diff --git a/DOCS/man/options.rst b/DOCS/man/options.rst
+index 3f0e066..b87cda8 100644
+--- a/DOCS/man/options.rst
++++ b/DOCS/man/options.rst
+@@ -2644,6 +2644,14 @@ Subtitles
+     Specify the position of secondary subtitles on the screen. This is similar
+     to ``--sub-pos`` but for secondary subtitles.
+ 
++``--sub-image-top-pos=<default|-100-100>``
++    Where image subtitles at the top of the frame start, in % of the video's
++    height. ``--sub-pos`` does not move those. Below 0 is above the video, as far
++    as the window has room there. ``default`` leaves them where they were authored.
++
++    This applies to images that start in the uppermost quarter of the frame and
++    end in its upper half, and only to the primary subtitles.
++
+ ``--sub-speed=<0.1-10.0>``
+     Multiply the subtitle event timestamps with the given value. Can be used
+     to fix the playback speed for frame-based subtitle formats. Affects text
+diff --git a/options/options.c b/options/options.c
+index 89eef56..a9d2d44 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -383,6 +383,8 @@ const struct m_sub_options mp_subtitle_shared_sub_opts = {
+         {"secondary-sub-delay", OPT_DOUBLE(sub_delay[1])},
+         {"sub-pos", OPT_FLOAT(sub_pos[0]), M_RANGE(0.0, 150.0)},
+         {"secondary-sub-pos", OPT_FLOAT(sub_pos[1]), M_RANGE(0.0, 150.0)},
++        {"sub-image-top-pos", OPT_FLOAT(sub_image_top_pos), M_RANGE(-100.0, 100.0),
++            .flags = M_OPT_DEFAULT_NAN},
+         {"sub-scale", OPT_FLOAT(sub_scale[0]), M_RANGE(0, 100)},
+         {"secondary-sub-scale", OPT_FLOAT(sub_scale[1]), M_RANGE(0, 100)},
+         {"sub-visibility", OPT_BOOL(sub_visibility[0])},
+@@ -412,6 +414,7 @@ const struct m_sub_options mp_subtitle_shared_sub_opts = {
+         .sub_scale[1] = 1,
+         .ass_style_override[0] = ASS_STYLE_OVERRIDE_SCALE,
+         .ass_style_override[1] = ASS_STYLE_OVERRIDE_STRIP,
++        .sub_image_top_pos = NAN,
+     },
+     .change_flags = UPDATE_OSD,
+ };
+diff --git a/options/options.h b/options/options.h
+index 063fef8..4af82c3 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -143,6 +143,7 @@ struct mp_subtitle_shared_opts {
+     float sub_scale[2];
+     bool sub_visibility[2];
+     int ass_style_override[2];
++    float sub_image_top_pos;
+ };
+ 
+ struct mp_osd_render_opts {
+diff --git a/player/command.c b/player/command.c
+index 4721e85..139eb76 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -3590,6 +3590,45 @@ static int mp_property_sub_end(void *ctx, struct m_property *prop,
+     return property_time(action, arg, end);
+ }
+ 
++static int mp_property_sub_images(void *ctx, struct m_property *prop,
++                                  int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct track *track = mpctx->current_track[*(int *)prop->priv][STREAM_SUB];
++    struct dec_sub *sub = track ? track->d_sub : NULL;
++    struct sd_images images = {
++        .dim = osd_get_vo_res(mpctx->osd),
++        .pts = mpctx->playback_pts,
++    };
++    if (!sub || images.pts == MP_NOPTS_VALUE || !images.dim.display_par)
++        return M_PROPERTY_UNAVAILABLE;
++
++    switch (action) {
++    case M_PROPERTY_GET_TYPE:
++        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
++        return M_PROPERTY_OK;
++    case M_PROPERTY_GET:
++    case M_PROPERTY_GET_NODE: {
++        if (sub_control(sub, SD_CTRL_GET_IMAGES, &images) != CONTROL_OK)
++            return M_PROPERTY_UNAVAILABLE;
++        struct mpv_node *node = arg;
++        node_init(node, MPV_FORMAT_NODE_ARRAY, NULL);
++        for (int n = 0; n < images.num_entries; n++) {
++            struct sd_image *image = &images.entries[n];
++            struct mpv_node *entry = node_array_add(node, MPV_FORMAT_NODE_MAP);
++            node_map_add_int64(entry, "x", image->x);
++            node_map_add_int64(entry, "y", image->y);
++            node_map_add_int64(entry, "w", image->w);
++            node_map_add_int64(entry, "h", image->h);
++            node_map_add_string(entry, "place", image->place);
++        }
++        talloc_free(images.entries);
++        return M_PROPERTY_OK;
++    }
++    }
++    return M_PROPERTY_NOT_IMPLEMENTED;
++}
++
+ static int mp_property_sub_lines(void *ctx, struct m_property *prop,
+                                  int action, void *arg)
+ {
+@@ -4881,6 +4920,10 @@ static const struct m_property mp_properties_base[] = {
+         .priv = (void *)&(const int){0}},
+     {"secondary-sub-end", mp_property_sub_end,
+         .priv = (void *)&(const int){1}},
++    {"sub-images", mp_property_sub_images,
++        .priv = (void *)&(const int){0}},
++    {"secondary-sub-images", mp_property_sub_images,
++        .priv = (void *)&(const int){1}},
+     {"sub-lines", mp_property_sub_lines,
+         .priv = (void *)&(const int){0}},
+     {"secondary-sub-lines", mp_property_sub_lines,
+@@ -4971,6 +5014,7 @@ static const char *const *const mp_event_property_change[] = {
+       "decoder-frame-drop-count", "frame-drop-count", "video-frame-info",
+       "vf-metadata", "af-metadata", "sub-start", "sub-end", "secondary-sub-start",
+       "secondary-sub-end", "sub-lines", "secondary-sub-lines", "video-out-params",
++      "sub-images", "secondary-sub-images",
+       "video-dec-params", "video-params", "deinterlace-active", "video-target-params"),
+     E(MP_EVENT_DURATION_UPDATE, "duration"),
+     E(MPV_EVENT_VIDEO_RECONFIG, "video-out-params", "video-params",
+diff --git a/sub/dec_sub.c b/sub/dec_sub.c
+index 33b3878..16f72b5 100644
+--- a/sub/dec_sub.c
++++ b/sub/dec_sub.c
+@@ -528,6 +528,12 @@ int sub_control(struct dec_sub *sub, enum sd_ctrl cmd, void *arg)
+             a[0] = pts_from_subtitle(sub, arg2[0]);
+         break;
+     }
++    case SD_CTRL_GET_IMAGES: {
++        struct sd_images *images = arg;
++        images->pts = pts_to_subtitle(sub, images->pts);
++        propagate = true;
++        break;
++    }
+     case SD_CTRL_UPDATE_OPTS: {
+         uint64_t flags = *(uint64_t *)arg;
+         if (m_config_cache_update(sub->opts_cache))
+diff --git a/sub/dec_sub.h b/sub/dec_sub.h
+index 63832cb..8db4946 100644
+--- a/sub/dec_sub.h
++++ b/sub/dec_sub.h
+@@ -23,6 +23,7 @@ enum sd_ctrl {
+     SD_CTRL_RESET_SOFT,
+     SD_CTRL_UPDATE_OPTS,
+     SD_CTRL_APPLY_DVDNAV,   // const struct stream_nav_state *
++    SD_CTRL_GET_IMAGES,     // struct sd_images *
+ };
+ 
+ enum sd_text_type {
+@@ -36,6 +37,19 @@ struct sd_times {
+     double end;
+ };
+ 
++// One bitmap of an image subtitle, where it is drawn on the OSD.
++struct sd_image {
++    int x, y, w, h;
++    const char *place;      // "top", "bottom" or "other"
++};
++
++struct sd_images {
++    struct mp_osd_res dim;  // in
++    double pts;             // in
++    struct sd_image *entries;
++    int num_entries;
++};
++
+ struct attachment_list {
+     struct demux_attachment *entries;
+     int num_entries;
+diff --git a/sub/sd_lavc.c b/sub/sd_lavc.c
+index ce9416e..ed79d39 100644
+--- a/sub/sd_lavc.c
++++ b/sub/sd_lavc.c
+@@ -480,35 +480,22 @@ static struct sub *get_current(struct sd_lavc_priv *priv, double pts)
+     return current;
+ }
+ 
+-static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res d,
+-                                       int format, double pts)
++// A line at the top of the frame, rather than a sign further down or an image
++// that covers most of it.
++static bool is_top_image(const struct sub_bitmap *sub, int h)
++{
++    return sub->y < h / 4 && sub->y + sub->h <= h / 2;
++}
++
++// Turn the authored places of the images in res into the ones on the OSD. Return
++// the height of the frame they were authored for.
++static int place_bitmaps(struct sd *sd, struct sub *current, struct mp_osd_res d,
++                         struct sub_bitmaps *res)
+ {
+     struct sd_lavc_priv *priv = sd->priv;
+     struct mp_subtitle_opts *opts = sd->opts;
+     struct mp_subtitle_shared_opts *shared_opts = sd->shared_opts;
+-
+-    priv->current_pts = pts;
+-
+-    struct sub *current = get_current(priv, pts);
+-
+-    if (!current)
+-        return NULL;
+-
+-    MP_TARRAY_GROW(priv, priv->outbitmaps, current->count);
+-    for (int n = 0; n < current->count; n++)
+-        priv->outbitmaps[n] = current->inbitmaps[n];
+-
+-    struct sub_bitmaps *res = &(struct sub_bitmaps){0};
+-    res->parts = priv->outbitmaps;
+-    res->num_parts = current->count;
+-    if (priv->displayed_id != current->id)
+-        res->change_id++;
+-    priv->displayed_id = current->id;
+-    res->packed = current->data;
+-    res->packed_w = current->bound_w;
+-    res->packed_h = current->bound_h;
+-    res->format = SUBBITMAP_BGRA;
+-    res->video_color_space = true;
++    struct mp_osd_res video = d;
+ 
+     double video_par = 0;
+     if (priv->avctx->codec_id == AV_CODEC_ID_DVD_SUBTITLE &&
+@@ -585,6 +572,61 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res d,
+         }
+     }
+ 
++    // Unlike sub-pos, this is where the images start and not an offset, so that
++    // lines authored at different heights can be given the same one.
++    float top_pos = shared_opts->sub_image_top_pos;
++    if (sd->order == 0 && !isnan(top_pos) && shared_opts->ass_style_override[0]) {
++        int y0 = INT_MAX, y1 = INT_MIN;
++        for (int n = 0; n < res->num_parts; n++) {
++            struct sub_bitmap *sub = &res->parts[n];
++            if (is_top_image(&current->inbitmaps[n], h)) {
++                y0 = MPMIN(y0, sub->y);
++                y1 = MPMAX(y1, sub->y + sub->dh);
++            }
++        }
++        if (y0 < y1) {
++            int y = video.mt + lrint((video.h - video.mt - video.mb) * top_pos / 100);
++            y = MPCLAMP(y, 0, MPMAX(video.h - (y1 - y0), 0));
++            for (int n = 0; n < res->num_parts; n++) {
++                if (is_top_image(&current->inbitmaps[n], h))
++                    res->parts[n].y += y - y0;
++            }
++        }
++    }
++
++    return h;
++}
++
++static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res d,
++                                       int format, double pts)
++{
++    struct sd_lavc_priv *priv = sd->priv;
++
++    priv->current_pts = pts;
++
++    struct sub *current = get_current(priv, pts);
++
++    if (!current)
++        return NULL;
++
++    MP_TARRAY_GROW(priv, priv->outbitmaps, current->count);
++    for (int n = 0; n < current->count; n++)
++        priv->outbitmaps[n] = current->inbitmaps[n];
++
++    struct sub_bitmaps *res = &(struct sub_bitmaps){0};
++    res->parts = priv->outbitmaps;
++    res->num_parts = current->count;
++    if (priv->displayed_id != current->id)
++        res->change_id++;
++    priv->displayed_id = current->id;
++    res->packed = current->data;
++    res->packed_w = current->bound_w;
++    res->packed_h = current->bound_h;
++    res->format = SUBBITMAP_BGRA;
++    res->video_color_space = true;
++
++    place_bitmaps(sd, current, d, res);
++
+     if (priv->prevret_num != res->num_parts)
+         res->change_id++;
+ 
+@@ -629,6 +671,31 @@ static struct sd_times get_times(struct sd *sd, double pts)
+     return res;
+ }
+ 
++static void get_images(struct sd *sd, struct sd_images *images)
++{
++    struct sd_lavc_priv *priv = sd->priv;
++    struct sub *current = get_current(priv, images->pts);
++    if (!current || !current->count)
++        return;
++
++    struct sub_bitmaps res = {
++        .parts = talloc_memdup(NULL, current->inbitmaps,
++                               current->count * sizeof(current->inbitmaps[0])),
++        .num_parts = current->count,
++    };
++    int h = place_bitmaps(sd, current, images->dim, &res);
++    for (int n = 0; n < res.num_parts; n++) {
++        struct sub_bitmap *sub = &res.parts[n], *from = &current->inbitmaps[n];
++        struct sd_image image = {
++            .x = sub->x, .y = sub->y, .w = sub->dw, .h = sub->dh,
++            .place = is_top_image(from, h) ? "top" :
++                     from->y >= h / 2 ? "bottom" : "other",
++        };
++        MP_TARRAY_APPEND(NULL, images->entries, images->num_entries, image);
++    }
++    talloc_free(res.parts);
++}
++
+ static bool accepts_packet(struct sd *sd, double min_pts)
+ {
+     struct sd_lavc_priv *priv = sd->priv;
+@@ -759,6 +826,9 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
+     case SD_CTRL_SET_VIDEO_PARAMS:
+         priv->video_params = *(struct mp_image_params *)arg;
+         return CONTROL_OK;
++    case SD_CTRL_GET_IMAGES:
++        get_images(sd, arg);
++        return CONTROL_OK;
+     case SD_CTRL_APPLY_DVDNAV: {
+         const struct stream_nav_state *nav = arg;
+         bool menu_closed = priv->menu_active && !nav->menu_active;

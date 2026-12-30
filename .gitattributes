@@ -1,0 +1,2 @@
+# git am needs the line endings a patch was made with.
+*.patch -text
