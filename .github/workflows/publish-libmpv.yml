@@ -2,8 +2,9 @@ name: Publish Curated libmpv-2.dll
 
 # Builds the newest mpv with the patches of this repo, as LGPL, and publishes it
 # as a pre-release. The build recipe is upstream's: zhongfly/mpv-winbuild on top
-# of shinchiro/mpv-winbuild-cmake. The first run also builds the compiler, which
-# adds about 25 minutes to the 40 of the rest.
+# of shinchiro/mpv-winbuild-cmake. That takes 40 to 80 minutes, and 25
+# to 40 more when the compiler has to be built too: after a change to its recipe,
+# or when GitHub has dropped the saved one, which it does after 7 days without use.
 on:
   schedule:
     - cron: '0 6 * * 1'
@@ -72,7 +73,8 @@ jobs:
       run:
         shell: bash
     env:
-      CCACHE_MAXSIZE: 500M
+      # Builds filled 500M, and a full cache drops objects before they can be reused.
+      CCACHE_MAXSIZE: 2G
       CCACHE_SLOPPINESS: locale,time_macros
     steps:
       - name: Install the build tools
@@ -197,6 +199,7 @@ jobs:
             -DCLANG_PACKAGES_LTO=ON -DENABLE_CCACHE=ON \
             -DSINGLE_SOURCE_LOCATION="$ROOT/src_packages" -DRUSTUP_LOCATION="$ROOT/install_rustup" \
             -G Ninja -S . -B build64
+          ccache --zero-stats
           # Goes on after a failure, so that one run shows all of them. The second try
           # does only what is left, for a download that failed because a site was down.
           ninja -C build64 -k 0 mpv || { sleep 300; ninja -C build64 -k 0 mpv; }
@@ -204,6 +207,10 @@ jobs:
             echo "::error::The recipe changed during the build."
             exit 1
           fi
+
+      - name: Show how many compiled objects were reused
+        if: always()
+        run: ccache --show-stats --verbose || true
 
       - name: Save compiled objects
         if: always()
