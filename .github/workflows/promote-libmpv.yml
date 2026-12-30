@@ -1,0 +1,53 @@
+name: Release or hold a libmpv build
+
+# New builds are published as pre-releases. This makes one the latest release
+# once it is a week old. Run it by hand to hold a build or to skip the wait.
+on:
+  schedule:
+    - cron: '30 7 * * *'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to do
+        type: choice
+        default: check
+        options:
+          - check
+          - release-now
+          - hold
+          - unhold
+      tag:
+        description: The build's tag, such as 2026-12-28-ec8b33a694 (not needed for check)
+        type: string
+        default: ''
+      dry_run:
+        description: Only show what would happen
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# Not the group of publish-libmpv.yml: a run waiting in a group is cancelled by
+# the next one, and a cancelled publish would skip a week.
+concurrency:
+  group: promote-libmpv
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test the rules
+        run: node --test scripts/promote.test.mjs
+
+      - name: Apply them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ACTION: ${{ inputs.action || 'check' }}
+          TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: node scripts/promote.mjs "$ACTION" "$TAG"

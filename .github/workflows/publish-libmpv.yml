@@ -77,7 +77,7 @@ jobs:
           (cd work/dist && 7z a -t7z -mx=9 "../${{ steps.upstream.outputs.out_name }}" libmpv-2.dll >/dev/null)
           (cd work && sha256sum "${{ steps.upstream.outputs.out_name }}" > sha256.txt)
 
-      - name: Publish versioned release
+      - name: Publish as a pre-release (promote-libmpv.yml releases it a week later)
         if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -89,4 +89,4 @@ jobs:
             --target main \
             --title "LGPL libmpv-2.dll (${{ steps.upstream.outputs.out_name }})" \
             --notes "Curated LGPL x86_64 libmpv-2.dll mirrored from upstream mpv-winbuild for HighScenes." \
-            --latest
+            --prerelease
