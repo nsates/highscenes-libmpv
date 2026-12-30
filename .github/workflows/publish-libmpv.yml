@@ -91,6 +91,8 @@ jobs:
           git config --global pull.rebase true
           git config --global rebase.autoStash true
           git config --global fetch.prune true
+          # Codeberg was down during a build. Artifex, which makes mujs, has the same repo on GitHub.
+          git config --global url."https://github.com/ArtifexSoftware/mujs.git".insteadOf "https://codeberg.org/ccxvii/mujs.git"
           # Not the github.workspace expression, which is a path outside the container.
           echo "ROOT=$GITHUB_WORKSPACE/mpv-winbuild-cmake" >> "$GITHUB_ENV"
           echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> "$GITHUB_ENV"
@@ -195,8 +197,9 @@ jobs:
             -DCLANG_PACKAGES_LTO=ON -DENABLE_CCACHE=ON \
             -DSINGLE_SOURCE_LOCATION="$ROOT/src_packages" -DRUSTUP_LOCATION="$ROOT/install_rustup" \
             -G Ninja -S . -B build64
-          # Goes on after a failure, so that one run shows all of them.
-          ninja -C build64 -k 0 mpv
+          # Goes on after a failure, so that one run shows all of them. The second try
+          # does only what is left, for a download that failed because a site was down.
+          ninja -C build64 -k 0 mpv || { sleep 300; ninja -C build64 -k 0 mpv; }
           if [ "$(git rev-parse HEAD)" != "$RECIPE" ] || ! git diff --quiet; then
             echo "::error::The recipe changed during the build."
             exit 1
